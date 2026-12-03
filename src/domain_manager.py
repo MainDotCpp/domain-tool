@@ -73,24 +73,90 @@ class DomainManager:
         # 初始化数据库
         self.db = DomainDatabase(config.database_path)
         logger.debug(f"数据库初始化完成: {config.database_path}")
-        
-        # 初始化CloudFlare管理器
-        if config.cloudflare_api_key and config.cloudflare_email:
-            self.cf_manager = CloudFlareManager(
-                api_key=config.cloudflare_api_key,
-                email=config.cloudflare_email,
-                account_id=config.cloudflare_account_id
+
+        # 多 CloudFlare 账号：按名懒加载 / 缓存客户端
+        self._cf_managers: Dict[str, CloudFlareManager] = {}
+        self._cf_managers_lock = threading.Lock()
+
+        # 向后兼容：cf_manager 指向默认账号客户端（若已配置）
+        try:
+            self.cf_manager = self._get_cf_manager(self.config.get_cf_default())
+            logger.debug(
+                f"CloudFlare默认账号客户端就绪: {self.config.get_cf_default()} "
+                f"(已配置: {self.config.get_cf_account_names()})"
             )
-            logger.debug("CloudFlare管理器初始化完成 (使用Global API Key)")
-        elif config.cloudflare_api_token:
-            self.cf_manager = CloudFlareManager(
-                api_token=config.cloudflare_api_token,
-                account_id=config.cloudflare_account_id
-            )
-            logger.debug("CloudFlare管理器初始化完成 (使用API Token)")
-        else:
+        except DomainManagerError:
             self.cf_manager = None
-            logger.warning("CloudFlare API Key+Email 或 API Token 未配置，相关功能将不可用")
+            logger.warning("CloudFlare 账号未配置，相关功能将不可用")
+
+    def resolve_cf_account_name(
+        self,
+        domain_record: Optional[Dict] = None,
+        *,
+        for_new_sync: bool = False,
+    ) -> str:
+        """
+        解析应对该域名使用的 CloudFlare 账号名（唯一入口）。
+
+        - 新 sync（尚未 cloudflare_added）: 用 cf_default
+        - 已 sync: 用行内 cf_account；缺失则回退 old（兼容存量）
+        - 无域名记录时: cf_default
+        """
+        if for_new_sync or not domain_record:
+            return self.config.get_cf_default()
+
+        if domain_record.get('cloudflare_added') or domain_record.get('cloudflare_zone_id'):
+            account = domain_record.get('cf_account')
+            if account:
+                return account
+            # 存量已同步但未写 cf_account → 回退旧账号
+            return self.config.get_legacy_cf_account_name()
+
+        return self.config.get_cf_default()
+
+    def _get_cf_manager(self, account_name: Optional[str] = None) -> CloudFlareManager:
+        """按账号名懒加载并缓存 CloudFlareManager。"""
+        name = account_name or self.config.get_cf_default()
+        with self._cf_managers_lock:
+            if name in self._cf_managers:
+                return self._cf_managers[name]
+
+            try:
+                creds = self.config.get_cf_credentials(name)
+            except KeyError as e:
+                raise DomainManagerError(f"CloudFlare账号未配置: {name}") from e
+
+            if creds.get('api_key') and creds.get('email'):
+                manager = CloudFlareManager(
+                    api_key=creds.get('api_key'),
+                    email=creds.get('email'),
+                    account_id=creds.get('account_id'),
+                )
+            elif creds.get('api_token'):
+                manager = CloudFlareManager(
+                    api_token=creds.get('api_token'),
+                    account_id=creds.get('account_id'),
+                )
+            else:
+                raise DomainManagerError(
+                    f"CloudFlare账号 [{name}] 缺少 API Key+Email 或 API Token"
+                )
+
+            self._cf_managers[name] = manager
+            logger.debug(f"CloudFlare管理器已创建: account={name}")
+            return manager
+
+    def get_cf_manager_for_domain(
+        self,
+        domain_record: Optional[Dict] = None,
+        *,
+        for_new_sync: bool = False,
+    ) -> CloudFlareManager:
+        """解析账号并返回对应客户端。"""
+        account_name = self.resolve_cf_account_name(
+            domain_record, for_new_sync=for_new_sync
+        )
+        return self._get_cf_manager(account_name)
     
     def import_from_provider(self, provider_name: str) -> int:
         """
@@ -185,15 +251,22 @@ class DomainManager:
         Raises:
             DomainManagerError: 同步失败时
         """
-        if not self.cf_manager:
+        if not self.config.get_cf_account_names():
             raise DomainManagerError("CloudFlare API Token未配置")
-        
+
         try:
-            logger.info(f"开始同步域名到CloudFlare {'(预览模式)' if dry_run else ''}")
-            
-            # 验证CloudFlare凭据
-            if not self.cf_manager.validate_credentials():
-                raise DomainManagerError("CloudFlare API凭据验证失败")
+            default_account = self.config.get_cf_default()
+            logger.info(
+                f"开始同步域名到CloudFlare {'(预览模式)' if dry_run else ''} "
+                f"[默认账号={default_account}]"
+            )
+
+            # 验证默认账号凭据（新 sync 走 default）
+            cf_manager = self._get_cf_manager(default_account)
+            if not cf_manager.validate_credentials():
+                raise DomainManagerError(
+                    f"CloudFlare API凭据验证失败 [account={default_account}]"
+                )
             
             # 获取待同步的域名
             if force_retry:
@@ -311,7 +384,9 @@ class DomainManager:
         """
         domain_name = domain_record['domain_name']
         domain_id = domain_record['id']
-        
+        cf_account = self.resolve_cf_account_name(domain_record, for_new_sync=True)
+        cf_manager = self._get_cf_manager(cf_account)
+
         # 初始化步骤状态
         steps = {
             'add_to_cloudflare': False,
@@ -319,13 +394,13 @@ class DomainManager:
             'create_dns_records': False,
             'set_ssl_mode': False
         }
-        
+
         try:
-            logger.info(f"🔄 正在处理域名: {domain_name}")
-            
+            logger.info(f"🔄 正在处理域名: {domain_name} [cf_account={cf_account}]")
+
             # 步骤1: 添加域名到CloudFlare（如果已存在会返回现有Zone ID）
-            zone_id = self.cf_manager.add_zone(domain_name)
-            
+            zone_id = cf_manager.add_zone(domain_name)
+
             if not zone_id:
                 # 同步失败
                 self.db.update_sync_status(
@@ -338,27 +413,29 @@ class DomainManager:
                     'domain_name': domain_name,
                     'status': 'failed',
                     'error': '未获得有效的Zone ID',
-                    'steps': steps
+                    'steps': steps,
+                    'cf_account': cf_account,
                 }
-            
+
             # 步骤1成功
             steps['add_to_cloudflare'] = True
-            
-            # 更新数据库状态
+
+            # 更新数据库状态，写入所用 CF 账号
             self.db.update_sync_status(
                 domain_id=domain_id,
                 status='synced',
-                zone_id=zone_id
+                zone_id=zone_id,
+                cf_account=cf_account,
             )
-            logger.info(f"✅ 域名添加成功: {domain_name} -> {zone_id}")
-            
+            logger.info(f"✅ 域名添加成功: {domain_name} -> {zone_id} [{cf_account}]")
+
             # 步骤2: 获取CloudFlare名称服务器并更新NS记录
             ns_success = False
             try:
-                nameservers = self.cf_manager.get_nameservers(zone_id)
+                nameservers = cf_manager.get_nameservers(zone_id)
                 if nameservers:
                     logger.info(f"🔗 CloudFlare名称服务器 [{domain_name}]: {', '.join(nameservers)}")
-                    
+
                     # 检查是否需要更新GoDaddy NS记录
                     if self.config.auto_update_nameservers:
                         try:
@@ -379,13 +456,13 @@ class DomainManager:
                     logger.warning(f"⚠️ 无法获取CloudFlare名称服务器: {domain_name}")
             except Exception as e:
                 logger.error(f"❌ 获取名称服务器时发生错误 [{domain_name}]: {str(e)}")
-            
+
             steps['update_nameservers'] = ns_success
-            
+
             # 步骤3: 创建DNS记录
             dns_success = False
             try:
-                dns_records = self.cf_manager.create_basic_dns_records(zone_id, domain_name, None, self.config.default_target_ip)
+                dns_records = cf_manager.create_basic_dns_records(zone_id, domain_name, None, self.config.default_target_ip)
                 if dns_records:
                     logger.info(f"✅ DNS记录创建成功: {len(dns_records)} 条记录")
                     dns_success = True
@@ -393,13 +470,13 @@ class DomainManager:
                     logger.warning(f"⚠️ DNS记录创建失败: {domain_name}")
             except Exception as e:
                 logger.error(f"❌ 创建DNS记录时发生错误 [{domain_name}]: {str(e)}")
-            
+
             steps['create_dns_records'] = dns_success
-            
+
             # 步骤4: 设置SSL模式
             ssl_success = False
             try:
-                ssl_set = self.cf_manager.set_ssl_mode(zone_id, "flexible")
+                ssl_set = cf_manager.set_ssl_mode(zone_id, "flexible")
                 if ssl_set:
                     logger.info(f"✅ SSL模式设置成功: flexible")
                     ssl_success = True
@@ -407,14 +484,15 @@ class DomainManager:
                     logger.warning(f"⚠️ SSL模式设置失败（不影响其他功能）")
             except Exception as e:
                 logger.warning(f"⚠️ 设置SSL模式失败: {str(e)}（不影响其他功能）")
-            
+
             steps['set_ssl_mode'] = ssl_success
-            
+
             logger.info(f"🎉 域名同步完成: {domain_name}")
             return {
                 'domain_name': domain_name,
                 'status': 'success',
-                'steps': steps
+                'steps': steps,
+                'cf_account': cf_account,
             }
             
         except CloudFlareError as e:
@@ -529,15 +607,31 @@ class DomainManager:
                 db_stats['ns_updated'] = 'N/A'
                 db_stats['ns_pending'] = 'N/A'
             
-            # CloudFlare统计
-            cf_stats = {}
-            if self.cf_manager:
+            # CloudFlare统计（按账号分别汇总）
+            cf_stats = {
+                'default': self.config.get_cf_default(),
+                'accounts': self.config.get_cf_account_names(),
+                'by_account': {},
+            }
+            for account_name in self.config.get_cf_account_names():
                 try:
-                    cf_stats = self.cf_manager.get_stats()
+                    manager = self._get_cf_manager(account_name)
+                    cf_stats['by_account'][account_name] = manager.get_stats()
                 except Exception as e:
-                    logger.error(f"获取CloudFlare统计信息失败: {str(e)}")
-                    cf_stats = {'error': str(e)}
-            
+                    logger.error(f"获取CloudFlare统计失败 [{account_name}]: {str(e)}")
+                    cf_stats['by_account'][account_name] = {'error': str(e)}
+
+            # 兼容旧字段：默认账号统计扁平化
+            default_stats = cf_stats['by_account'].get(cf_stats['default'], {})
+            if isinstance(default_stats, dict) and 'error' not in default_stats:
+                cf_stats.update({
+                    'total_zones': default_stats.get('total_zones', 0),
+                    'active_zones': default_stats.get('active_zones', 0),
+                    'pending_zones': default_stats.get('pending_zones', 0),
+                })
+            elif isinstance(default_stats, dict) and 'error' in default_stats:
+                cf_stats['error'] = default_stats['error']
+
             return {
                 'database': db_stats,
                 'cloudflare': cf_stats,
@@ -629,19 +723,34 @@ class DomainManager:
         Returns:
             迁移结果字典
         """
-        if not self.cf_manager:
+        if not self.config.get_cf_account_names():
             raise DomainManagerError("CloudFlare API Token未配置")
-        
+
         try:
-            logger.info(f"开始完整域名迁移: {domain}")
-            
+            domain_record = self.db.get_domain_by_name(domain)
+            # 已同步严格用行内账号；未同步走 default
+            already_synced = bool(
+                domain_record
+                and (domain_record.get('cloudflare_added') or domain_record.get('cloudflare_zone_id'))
+            )
+            cf_account = self.resolve_cf_account_name(
+                domain_record,
+                for_new_sync=not already_synced,
+            )
+            cf_manager = self._get_cf_manager(cf_account)
+
+            logger.info(f"开始完整域名迁移: {domain} [cf_account={cf_account}]")
+
             # 验证CloudFlare凭据
-            if not self.cf_manager.validate_credentials():
-                raise DomainManagerError("CloudFlare API凭据验证失败")
-            
+            if not cf_manager.validate_credentials():
+                raise DomainManagerError(
+                    f"CloudFlare API凭据验证失败 [account={cf_account}]"
+                )
+
             result = {
                 'domain': domain,
                 'success': False,
+                'cf_account': cf_account,
                 'steps': {
                     'add_to_cloudflare': False,
                     'update_nameservers': False,
@@ -652,11 +761,11 @@ class DomainManager:
                 'dns_records': [],
                 'errors': []
             }
-            
+
             # 步骤1: 添加域名到CloudFlare
-            logger.info(f"步骤1: 添加域名到CloudFlare")
+            logger.info(f"步骤1: 添加域名到CloudFlare [{cf_account}]")
             try:
-                zone_id = self.cf_manager.add_zone(domain)
+                zone_id = cf_manager.add_zone(domain)
                 if zone_id:
                     result['zone_id'] = zone_id
                     result['steps']['add_to_cloudflare'] = True
@@ -667,15 +776,15 @@ class DomainManager:
             except Exception as e:
                 result['errors'].append(f"添加域名到CloudFlare失败: {str(e)}")
                 return result
-            
+
             # 步骤2: 更新名称服务器
             logger.info(f"步骤2: 更新名称服务器")
             try:
                 # 获取CloudFlare名称服务器
-                nameservers = self.cf_manager.get_nameservers(zone_id)
+                nameservers = cf_manager.get_nameservers(zone_id)
                 if nameservers:
                     logger.info(f"CloudFlare名称服务器: {', '.join(nameservers)}")
-                    
+
                     # 更新GoDaddy NS记录
                     ns_updated = self.update_domain_nameservers(domain, 'godaddy', nameservers)
                     if ns_updated:
@@ -687,11 +796,11 @@ class DomainManager:
                     result['errors'].append("无法获取CloudFlare名称服务器")
             except Exception as e:
                 result['errors'].append(f"更新名称服务器失败: {str(e)}")
-            
+
             # 步骤3: 创建DNS记录
             logger.info(f"步骤3: 创建DNS记录")
             try:
-                dns_records = self.cf_manager.create_basic_dns_records(zone_id, domain, target_ip, self.config.default_target_ip)
+                dns_records = cf_manager.create_basic_dns_records(zone_id, domain, target_ip, self.config.default_target_ip)
                 if dns_records:
                     result['dns_records'] = dns_records
                     result['steps']['create_dns_records'] = True
@@ -700,11 +809,11 @@ class DomainManager:
                     result['errors'].append("DNS记录创建失败")
             except Exception as e:
                 result['errors'].append(f"创建DNS记录失败: {str(e)}")
-            
+
             # 步骤4: 设置SSL模式
             logger.info(f"步骤4: 设置SSL模式为 {ssl_mode}")
             try:
-                ssl_set = self.cf_manager.set_ssl_mode(zone_id, ssl_mode)
+                ssl_set = cf_manager.set_ssl_mode(zone_id, ssl_mode)
                 if ssl_set:
                     result['steps']['set_ssl_mode'] = True
                     logger.info(f"✅ SSL模式设置成功: {ssl_mode}")
@@ -714,14 +823,15 @@ class DomainManager:
             except Exception as e:
                 result['steps']['set_ssl_mode'] = False
                 logger.warning(f"⚠️ 设置SSL模式失败: {str(e)}（不影响其他功能）")
-            
+
             # 更新数据库状态
             domain_record = self.db.get_domain_by_name(domain)
             if domain_record:
                 self.db.update_sync_status(
                     domain_id=domain_record['id'],
                     status='synced',
-                    zone_id=zone_id
+                    zone_id=zone_id,
+                    cf_account=cf_account,
                 )
                 if result['steps']['update_nameservers']:
                     self.db.update_nameserver_status(domain_record['id'], True)
@@ -757,39 +867,41 @@ class DomainManager:
             if not domain_record:
                 return {'error': '域名不存在'}
             
+            cf_account = self.resolve_cf_account_name(domain_record)
             status = {
                 'domain': domain,
                 'in_cloudflare': domain_record['cloudflare_added'],
                 'zone_id': domain_record['cloudflare_zone_id'],
+                'cf_account': domain_record.get('cf_account') or (
+                    cf_account if domain_record.get('cloudflare_added') else None
+                ),
                 'ns_updated': domain_record.get('ns_updated', False),
                 'sync_status': domain_record['sync_status'],
                 'last_sync': domain_record['last_sync_attempt']
             }
-            
-            # 如果域名已在CloudFlare，获取更多信息
+
+            # 如果域名已在CloudFlare，获取更多信息（必须用该域账号）
             if domain_record['cloudflare_added'] and domain_record['cloudflare_zone_id']:
                 zone_id = domain_record['cloudflare_zone_id']
-                
+                cf_manager = self._get_cf_manager(cf_account)
+
                 # 获取SSL模式
                 try:
-                    ssl_mode = self.cf_manager.get_ssl_mode(zone_id)
+                    ssl_mode = cf_manager.get_ssl_mode(zone_id)
                     status["ssl_mode"] = ssl_mode
                 except Exception as e:
                     logger.debug(f"获取SSL模式失败: {str(e)}")
-                    status["ssl_mode"] = "unknown"  # 设置为unknown而不是None
-                except Exception as e:
-                    logger.debug(f"获取SSL模式失败: {str(e)}")
-                    status['ssl_mode'] = 'unknown'  # 设置为unknown而不是None
-                
+                    status['ssl_mode'] = 'unknown'
+
                 # 获取DNS记录数量
-                dns_records = self.cf_manager.list_dns_records(zone_id)
+                dns_records = cf_manager.list_dns_records(zone_id)
                 status['dns_records_count'] = len(dns_records)
-                
+
                 # 获取Zone状态
-                zone_info = self.cf_manager.get_zone_info(zone_id)
+                zone_info = cf_manager.get_zone_info(zone_id)
                 if zone_info:
                     status['zone_status'] = zone_info.get('status')
-            
+
             return status
             
         except Exception as e:
@@ -816,16 +928,23 @@ class DomainManager:
             logger.error(f"验证GoDaddy凭据失败: {str(e)}")
             results['godaddy'] = False
         
-        # 验证CloudFlare凭据
-        try:
-            if self.cf_manager:
-                results['cloudflare'] = self.cf_manager.validate_credentials()
-            else:
-                results['cloudflare'] = False
-        except Exception as e:
-            logger.error(f"验证CloudFlare凭据失败: {str(e)}")
+        # 验证CloudFlare凭据（逐账号）
+        cf_results = {}
+        for account_name in self.config.get_cf_account_names():
+            try:
+                manager = self._get_cf_manager(account_name)
+                cf_results[account_name] = manager.validate_credentials()
+            except Exception as e:
+                logger.error(f"验证CloudFlare凭据失败 [{account_name}]: {str(e)}")
+                cf_results[account_name] = False
+
+        if cf_results:
+            results['cloudflare'] = all(cf_results.values())
+            results['cloudflare_accounts'] = cf_results
+        else:
             results['cloudflare'] = False
-        
+            results['cloudflare_accounts'] = {}
+
         return results
     
     def refresh_domains_info(self, mode: str = 'basic', dry_run: bool = False) -> Dict[str, int]:
@@ -957,9 +1076,9 @@ class DomainManager:
         
         refresh_info = {}
         zone_id_updated = False
-        
+
         try:
-            if not self.cf_manager:
+            if not self.config.get_cf_account_names():
                 logger.warning(f"CloudFlare管理器未初始化，跳过CloudFlare相关检查: {domain_name}")
                 self.db.update_refresh_status(domain_id, 'success')
                 return {
@@ -967,14 +1086,19 @@ class DomainManager:
                     'status': 'success',
                     'refresh_info': refresh_info
                 }
-            
+
+            cf_account = self.resolve_cf_account_name(domain_record)
+            cf_manager = self._get_cf_manager(cf_account)
+
             current_zone_id = domain_record.get('cloudflare_zone_id')
-            
-            # 情况1: 数据库中有zone_id，验证其有效性
+
+            # 情况1: 数据库中有zone_id，验证其有效性（必须打在正确账号）
             if current_zone_id:
-                logger.debug(f"检查现有Zone ID: {domain_name} -> {current_zone_id}")
-                zone_info = self.cf_manager.get_zone_info(current_zone_id)
-                
+                logger.debug(
+                    f"检查现有Zone ID: {domain_name} -> {current_zone_id} [{cf_account}]"
+                )
+                zone_info = cf_manager.get_zone_info(current_zone_id)
+
                 if zone_info:
                     # Zone ID有效，更新状态信息
                     refresh_info['cf_zone_status'] = zone_info.get('status')
@@ -983,24 +1107,25 @@ class DomainManager:
                     # Zone ID无效，需要重新查找
                     logger.warning(f"Zone ID无效，尝试重新查找: {domain_name}")
                     current_zone_id = None  # 重置，触发重新查找
-            
-            # 情况2: 数据库中没有zone_id或zone_id无效，尝试查找
+
+            # 情况2: 数据库中没有zone_id或zone_id无效，尝试在对应账号查找
             if not current_zone_id:
-                logger.info(f"查找域名的Zone ID: {domain_name}")
-                found_zone_id = self.cf_manager.check_zone_exists(domain_name)
-                
+                logger.info(f"查找域名的Zone ID: {domain_name} [{cf_account}]")
+                found_zone_id = cf_manager.check_zone_exists(domain_name)
+
                 if found_zone_id:
                     # 找到了zone_id，更新数据库
                     logger.info(f"找到Zone ID: {domain_name} -> {found_zone_id}")
                     self.db.update_sync_status(
                         domain_id=domain_id,
                         status='synced',
-                        zone_id=found_zone_id
+                        zone_id=found_zone_id,
+                        cf_account=cf_account,
                     )
                     zone_id_updated = True
-                    
+
                     # 获取Zone状态信息
-                    zone_info = self.cf_manager.get_zone_info(found_zone_id)
+                    zone_info = cf_manager.get_zone_info(found_zone_id)
                     if zone_info:
                         refresh_info['cf_zone_status'] = zone_info.get('status')
                         logger.debug(f"更新Zone状态: {domain_name} -> {zone_info.get('status')}")
@@ -1089,22 +1214,23 @@ class DomainManager:
             except Exception as e:
                 logger.warning(f"获取域名注册商信息失败 [{domain_name}]: {str(e)}")
             
-            # 从CloudFlare获取详细信息
-            if domain_record.get('cloudflare_zone_id') and self.cf_manager:
+            # 从CloudFlare获取详细信息（按域名账号）
+            if domain_record.get('cloudflare_zone_id') and self.config.get_cf_account_names():
                 zone_id = domain_record['cloudflare_zone_id']
-                
+                cf_manager = self.get_cf_manager_for_domain(domain_record)
+
                 try:
                     # 获取SSL模式
-                    ssl_mode = self.cf_manager.get_ssl_mode(zone_id)
+                    ssl_mode = cf_manager.get_ssl_mode(zone_id)
                     if ssl_mode:
                         refresh_info['cf_ssl_mode'] = ssl_mode
-                    
+
                     # 获取DNS记录数量
-                    dns_records = self.cf_manager.list_dns_records(zone_id)
+                    dns_records = cf_manager.list_dns_records(zone_id)
                     refresh_info['dns_records_count'] = len(dns_records)
-                    
+
                     logger.debug(f"获取CloudFlare详细信息: {domain_name}")
-                    
+
                 except Exception as e:
                     logger.warning(f"获取CloudFlare详细信息失败 [{domain_name}]: {str(e)}")
             
@@ -1160,48 +1286,49 @@ class DomainManager:
                 raise DomainManagerError(f"域名 {domain} 未同步到CloudFlare")
             
             zone_id = domain_record['cloudflare_zone_id']
-            
-            # 检查CloudFlare管理器是否可用
-            if not self.cf_manager:
-                raise DomainManagerError("CloudFlare管理器未初始化")
-            
+            cf_account = self.resolve_cf_account_name(domain_record)
+            cf_manager = self._get_cf_manager(cf_account)
+
             # 验证Zone是否仍然存在
-            zone_info = self.cf_manager.get_zone_info(zone_id)
+            zone_info = cf_manager.get_zone_info(zone_id)
             if not zone_info:
-                raise DomainManagerError(f"Zone不存在或已被删除: {zone_id}")
-            
+                raise DomainManagerError(
+                    f"Zone不存在或已被删除: {zone_id} [cf_account={cf_account}]"
+                )
+
             # 获取当前DNS记录用于预览
-            current_records = self.cf_manager.list_dns_records(zone_id)
-            
+            current_records = cf_manager.list_dns_records(zone_id)
+
             # 过滤要删除的记录（用于预览）
             default_types = ['A', 'AAAA', 'CNAME'] if record_types is None else record_types
             protected_types = {'NS', 'MX', 'TXT', 'SRV'}
-            
+
             records_to_delete = []
             for record in current_records:
                 record_type = record['type']
                 if record_type in default_types and record_type not in protected_types:
                     records_to_delete.append(record)
-            
+
             result = {
                 'domain': domain,
                 'zone_id': zone_id,
+                'cf_account': cf_account,
                 'current_records': current_records,
                 'records_to_delete': records_to_delete,
                 'total_records': len(current_records),
                 'will_delete': len(records_to_delete),
                 'dry_run': dry_run
             }
-            
+
             if dry_run:
                 # 预览模式，不执行实际删除
                 logger.info(f"预览删除DNS记录: {domain} - 将删除 {len(records_to_delete)} 条记录")
                 result['status'] = 'preview'
                 return result
-            
+
             # 执行实际删除
-            logger.info(f"执行删除DNS记录: {domain}")
-            delete_stats = self.cf_manager.delete_all_dns_records(
+            logger.info(f"执行删除DNS记录: {domain} [{cf_account}]")
+            delete_stats = cf_manager.delete_all_dns_records(
                 zone_id=zone_id,
                 record_types=record_types,
                 preserve_ns=True  # 始终保留NS记录以确保安全

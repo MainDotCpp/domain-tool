@@ -240,21 +240,47 @@ def stats(ctx):
         except Exception as e:
             click.echo("\n🔄 刷新统计: 数据库需要升级")
         
+        # DB 侧 CF 账号分布
+        by_cf = db_stats.get('by_cf_account') or {}
+        if by_cf:
+            click.echo("\n🏷️  已同步域名按 CF 账号:")
+            for acct, cnt in sorted(by_cf.items()):
+                click.echo(f"  {acct}: {cnt}")
+
         # CloudFlare统计
         cf_stats = statistics.get('cloudflare', {})
         if cf_stats:
             click.echo("\n☁️  CloudFlare统计:")
-            if 'error' in cf_stats:
+            if cf_stats.get('accounts'):
+                click.echo(f"  已配置账号: {', '.join(cf_stats['accounts'])}")
+            if cf_stats.get('default'):
+                click.echo(f"  默认账号(cf_default): {cf_stats['default']}")
+            by_account = cf_stats.get('by_account') or {}
+            if by_account:
+                for acct, acct_stats in by_account.items():
+                    if 'error' in acct_stats:
+                        click.echo(f"  [{acct}] ❌ 获取失败: {acct_stats['error']}")
+                    else:
+                        click.echo(
+                            f"  [{acct}] Zone={acct_stats.get('total_zones', 0)} "
+                            f"active={acct_stats.get('active_zones', 0)} "
+                            f"pending={acct_stats.get('pending_zones', 0)}"
+                        )
+            elif 'error' in cf_stats:
                 click.echo(f"  ❌ 获取失败: {cf_stats['error']}")
             else:
                 click.echo(f"  总Zone数: {cf_stats.get('total_zones', 0)}")
                 click.echo(f"  活跃Zone: {cf_stats.get('active_zones', 0)}")
                 click.echo(f"  待激活Zone: {cf_stats.get('pending_zones', 0)}")
-        
+
         # 配置状态
         config_valid = statistics.get('config_valid', False)
         config_status = "✅ 有效" if config_valid else "❌ 无效"
         click.echo(f"\n⚙️  配置状态: {config_status}")
+        click.echo(
+            f"  CF账号: {', '.join(config.get_cf_account_names()) or '无'} "
+            f"(default={config.get_cf_default()})"
+        )
         
     except Exception as e:
         click.echo(f"❌ 获取统计信息失败: {str(e)}", err=True)
@@ -302,9 +328,14 @@ def validate_credentials(ctx):
         results = manager.validate_all_credentials()
         
         for service, valid in results.items():
+            if service == 'cloudflare_accounts':
+                continue
             status = "✅ 有效" if valid else "❌ 无效"
             service_name = "GoDaddy" if service == "godaddy" else "CloudFlare"
             click.echo(f"{service_name}: {status}")
+            if service == 'cloudflare':
+                for acct, ok in (results.get('cloudflare_accounts') or {}).items():
+                    click.echo(f"  [{acct}]: {'✅ 有效' if ok else '❌ 无效'}")
         
         all_valid = all(results.values())
         if all_valid:
@@ -409,6 +440,7 @@ def migration_status(ctx, domain):
         
         click.echo(f"📊 域名迁移状态: {status['domain']}")
         click.echo(f"  在CloudFlare: {'✅ 是' if status['in_cloudflare'] else '❌ 否'}")
+        click.echo(f"  CF账号: {status.get('cf_account') or 'N/A'}")
         click.echo(f"  Zone ID: {status['zone_id'] or 'N/A'}")
         click.echo(f"  NS已更新: {'✅ 是' if status['ns_updated'] else '❌ 否'}")
         click.echo(f"  同步状态: {status['sync_status']}")
@@ -463,10 +495,11 @@ def update_ns(ctx, domain, update_all, provider, force):
             for domain_record in synced_domains:
                 domain_name = domain_record['domain_name']
                 zone_id = domain_record['cloudflare_zone_id']
-                
+
                 try:
-                    # 获取CloudFlare名称服务器
-                    cf_nameservers = manager.cf_manager.get_nameservers(zone_id)
+                    # 获取CloudFlare名称服务器（按域名账号）
+                    cf_manager = manager.get_cf_manager_for_domain(domain_record)
+                    cf_nameservers = cf_manager.get_nameservers(zone_id)
                     if not cf_nameservers:
                         click.echo(f"❌ 无法获取 {domain_name} 的CloudFlare名称服务器")
                         failed_count += 1
@@ -503,8 +536,9 @@ def update_ns(ctx, domain, update_all, provider, force):
                 click.echo(f"❌ 域名 {domain} 未同步到CloudFlare")
                 sys.exit(1)
             
-            # 获取CloudFlare名称服务器
-            cf_nameservers = manager.cf_manager.get_nameservers(domain_record['cloudflare_zone_id'])
+            # 获取CloudFlare名称服务器（按域名账号）
+            cf_manager = manager.get_cf_manager_for_domain(domain_record)
+            cf_nameservers = cf_manager.get_nameservers(domain_record['cloudflare_zone_id'])
             if not cf_nameservers:
                 click.echo(f"❌ 无法获取 {domain} 的CloudFlare名称服务器")
                 sys.exit(1)
@@ -532,11 +566,11 @@ def _display_domains_table(domains):
         return
     
     # 表头
-    headers = ["ID", "域名", "注册商", "状态", "CloudFlare Zone ID", "NS已更新", "最后同步"]
-    
+    headers = ["ID", "域名", "注册商", "状态", "CF账号", "CloudFlare Zone ID", "NS已更新", "最后同步"]
+
     # 计算列宽
     col_widths = [len(h) for h in headers]
-    
+
     # 准备数据并计算最大宽度
     rows = []
     for domain in domains:
@@ -546,6 +580,7 @@ def _display_domains_table(domains):
             domain.get('domain_name', ''),
             domain.get('registrar', ''),
             domain.get('sync_status', ''),
+            domain.get('cf_account') or '-',
             domain.get('cloudflare_zone_id', '') or '-',
             ns_updated,
             domain.get('last_sync_attempt', '') or '-'

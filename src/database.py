@@ -55,6 +55,7 @@ class DomainDatabase:
                     purchase_date DATE,
                     cloudflare_added BOOLEAN DEFAULT FALSE,
                     cloudflare_zone_id TEXT,
+                    cf_account TEXT,
                     last_sync_attempt TIMESTAMP,
                     sync_status TEXT DEFAULT 'pending',
                     error_message TEXT,
@@ -65,13 +66,17 @@ class DomainDatabase:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
-            
-            # 创建索引
+
+            # 创建索引（cf_account 索引在列存在时才建，兼容尚未迁移的旧库）
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_sync_status ON domains(sync_status)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_cloudflare_added ON domains(cloudflare_added)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_domain_name ON domains(domain_name)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ns_updated ON domains(ns_updated)')
-            
+            cursor.execute("PRAGMA table_info(domains)")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            if 'cf_account' in existing_cols:
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_cf_account ON domains(cf_account)')
+
             conn.commit()
             logger.info("数据库表结构创建完成")
     
@@ -124,33 +129,54 @@ class DomainDatabase:
             logger.debug(f"获取到 {len(domains)} 个待同步域名")
             return domains
     
-    def update_sync_status(self, domain_id: int, status: str, zone_id: Optional[str] = None, error: Optional[str] = None) -> None:
+    def update_sync_status(
+        self,
+        domain_id: int,
+        status: str,
+        zone_id: Optional[str] = None,
+        error: Optional[str] = None,
+        cf_account: Optional[str] = None,
+    ) -> None:
         """
         更新域名同步状态
-        
+
         Args:
             domain_id: 域名ID
             status: 同步状态 (pending, synced, failed)
             zone_id: CloudFlare区域ID
             error: 错误信息
+            cf_account: CloudFlare 账号名（成功同步时写入）
         """
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            
+
             cloudflare_added = status == 'synced'
             current_time = datetime.now().isoformat()
-            
-            cursor.execute('''
-                UPDATE domains 
-                SET sync_status = ?, 
-                    cloudflare_added = ?,
-                    cloudflare_zone_id = ?,
-                    error_message = ?,
-                    last_sync_attempt = ?,
-                    updated_at = ?
-                WHERE id = ?
-            ''', (status, cloudflare_added, zone_id, error, current_time, current_time, domain_id))
-            
+
+            if cf_account is not None:
+                cursor.execute('''
+                    UPDATE domains
+                    SET sync_status = ?,
+                        cloudflare_added = ?,
+                        cloudflare_zone_id = ?,
+                        cf_account = ?,
+                        error_message = ?,
+                        last_sync_attempt = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                ''', (status, cloudflare_added, zone_id, cf_account, error, current_time, current_time, domain_id))
+            else:
+                cursor.execute('''
+                    UPDATE domains
+                    SET sync_status = ?,
+                        cloudflare_added = ?,
+                        cloudflare_zone_id = ?,
+                        error_message = ?,
+                        last_sync_attempt = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                ''', (status, cloudflare_added, zone_id, error, current_time, current_time, domain_id))
+
             conn.commit()
             logger.info(f"更新域名同步状态: ID {domain_id} -> {status}")
     
@@ -209,22 +235,36 @@ class DomainDatabase:
             total = cursor.fetchone()['total']
             
             # 已同步数
-            cursor.execute('SELECT COUNT(*) as synced FROM domains WHERE cloudflare_added = TRUE')
+            cursor.execute('SELECT COUNT(*) AS synced FROM domains WHERE cloudflare_added = 1')
             synced = cursor.fetchone()['synced']
-            
+
             # 待同步数
-            cursor.execute('SELECT COUNT(*) as pending FROM domains WHERE sync_status = "pending"')
-            pending = cursor.fetchone()['pending']
-            
+            cursor.execute("SELECT COUNT(*) AS pending_count FROM domains WHERE sync_status = 'pending'")
+            pending = cursor.fetchone()['pending_count']
+
             # 失败数
-            cursor.execute('SELECT COUNT(*) as failed FROM domains WHERE sync_status = "failed"')
-            failed = cursor.fetchone()['failed']
-            
+            cursor.execute("SELECT COUNT(*) AS failed_count FROM domains WHERE sync_status = 'failed'")
+            failed = cursor.fetchone()['failed_count']
+
+            # 按 CF 账号分布（列可能尚未迁移时跳过）
+            by_cf_account = {}
+            cursor.execute('PRAGMA table_info(domains)')
+            cols = {row[1] for row in cursor.fetchall()}
+            if 'cf_account' in cols:
+                cursor.execute('''
+                    SELECT COALESCE(cf_account, 'unset') AS acct, COUNT(*) AS cnt
+                    FROM domains
+                    WHERE cloudflare_added = 1
+                    GROUP BY 1
+                ''')
+                by_cf_account = {row['acct']: row['cnt'] for row in cursor.fetchall()}
+
             return {
                 'total': total,
                 'synced': synced,
                 'pending': pending,
-                'failed': failed
+                'failed': failed,
+                'by_cf_account': by_cf_account,
             }
     
     def domain_exists(self, domain_name: str) -> bool:
@@ -391,20 +431,50 @@ class DomainDatabase:
                     logger.info("数据库迁移：添加 refresh_status 列...")
                     cursor.execute("ALTER TABLE domains ADD COLUMN refresh_status TEXT DEFAULT 'never'")
                     migration_needed = True
-                
+
+                if 'cf_account' not in columns:
+                    logger.info("数据库迁移：添加 cf_account 列...")
+                    cursor.execute("ALTER TABLE domains ADD COLUMN cf_account TEXT")
+                    migration_needed = True
+                    # 回填存量已同步域名到旧账号（约定名 old）
+                    cursor.execute('''
+                        UPDATE domains
+                        SET cf_account = 'old'
+                        WHERE cf_account IS NULL
+                          AND (cloudflare_added = 1 OR cloudflare_zone_id IS NOT NULL)
+                    ''')
+                    logger.info(f"数据库迁移：回填 cf_account=old 共 {cursor.rowcount} 条")
+                else:
+                    # 列已存在时，仍补齐尚未回填的存量同步域名
+                    cursor.execute('''
+                        UPDATE domains
+                        SET cf_account = 'old'
+                        WHERE cf_account IS NULL
+                          AND (cloudflare_added = 1 OR cloudflare_zone_id IS NOT NULL)
+                    ''')
+                    if cursor.rowcount:
+                        migration_needed = True
+                        logger.info(f"数据库迁移：补回填 cf_account=old 共 {cursor.rowcount} 条")
+
                 # 创建新的索引
                 if migration_needed:
                     try:
                         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ns_updated ON domains(ns_updated)")
                         cursor.execute("CREATE INDEX IF NOT EXISTS idx_refresh_status ON domains(refresh_status)")
                         cursor.execute("CREATE INDEX IF NOT EXISTS idx_last_refresh_time ON domains(last_refresh_time)")
+                        cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_account ON domains(cf_account)")
                         logger.info("数据库迁移：创建索引...")
                     except sqlite3.Error as e:
                         logger.debug(f"创建索引失败（可能已存在）: {e}")
-                
+                else:
+                    try:
+                        cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_account ON domains(cf_account)")
+                    except sqlite3.Error as e:
+                        logger.debug(f"创建 cf_account 索引失败（可能已存在）: {e}")
+
                 # 提交更改
                 conn.commit()
-                
+
                 if migration_needed:
                     logger.info("数据库迁移完成")
                 else:

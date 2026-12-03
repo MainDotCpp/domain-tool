@@ -51,12 +51,26 @@ def migrate_database(db_path: str) -> bool:
             logger.info("添加 original_nameservers 列...")
             cursor.execute("ALTER TABLE domains ADD COLUMN original_nameservers TEXT")
             migration_needed = True
-        
+
+        # 检查并添加 cf_account 列，回填存量已同步域名
+        if 'cf_account' not in columns:
+            logger.info("添加 cf_account 列...")
+            cursor.execute("ALTER TABLE domains ADD COLUMN cf_account TEXT")
+            migration_needed = True
+            cursor.execute('''
+                UPDATE domains
+                SET cf_account = 'old'
+                WHERE cf_account IS NULL
+                  AND (cloudflare_added = 1 OR cloudflare_zone_id IS NOT NULL)
+            ''')
+            logger.info(f"回填 cf_account=old 共 {cursor.rowcount} 条")
+
         # 创建新的索引
         try:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_ns_updated ON domains(ns_updated)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_cf_account ON domains(cf_account)")
             if migration_needed:
-                logger.info("创建 ns_updated 索引...")
+                logger.info("创建 ns_updated / cf_account 索引...")
         except sqlite3.Error as e:
             logger.debug(f"创建索引失败（可能已存在）: {e}")
         
@@ -102,8 +116,8 @@ def check_migration_needed(db_path: str) -> bool:
         
         conn.close()
         
-        # 检查是否缺少NS相关字段
-        required_columns = ['ns_updated', 'ns_update_date', 'original_nameservers']
+        # 检查是否缺少NS / CF账号相关字段
+        required_columns = ['ns_updated', 'ns_update_date', 'original_nameservers', 'cf_account']
         missing_columns = [col for col in required_columns if col not in columns]
         
         return len(missing_columns) > 0

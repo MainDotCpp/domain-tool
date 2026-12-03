@@ -28,18 +28,46 @@
 pip install -r requirements.txt
 ```
 
-2. 配置API密钥：
+2. 配置API密钥（推荐复制 `.env.example` 为 `.env` 后填写）：
 ```bash
 export GODADDY_API_KEY="your_godaddy_key"
-export GODADDY_API_SECRET="your_godaddy_secret" 
-export CLOUDFLARE_API_TOKEN="your_cloudflare_token"
-export CLOUDFLARE_ACCOUNT_ID="your_cloudflare_account_id"
+export GODADDY_API_SECRET="your_godaddy_secret"
+# 单账号（向后兼容，视为 old）
+export CLOUDFLARE_API_KEY="your_old_key"
+export CLOUDFLARE_EMAIL="old@example.com"
+export CLOUDFLARE_ACCOUNT_ID="your_old_account_id"
 ```
 
 **获取CloudFlare账户ID的方法：**
 1. 登录CloudFlare仪表板
 2. 在右侧边栏找到"API"部分
 3. 复制"Account ID"字段的值
+
+### 双 CloudFlare 账号（old / new）
+
+用于旧账号容量将满时的过渡：**已同步域名继续走 `old`，新入库 / 新 sync 默认走 `new`**。本阶段不做整库迁移，也不会自动改注册商 NS 或删除旧 zone。
+
+```bash
+# 旧账号（存量域）
+export CLOUDFLARE_OLD_API_KEY="..."
+export CLOUDFLARE_OLD_EMAIL="old@example.com"
+export CLOUDFLARE_OLD_ACCOUNT_ID="..."
+
+# 新账号（新 sync 默认）
+export CLOUDFLARE_NEW_API_TOKEN="..."
+export CLOUDFLARE_NEW_ACCOUNT_ID="..."
+# 可选：显式指定默认账号（有 new 时默认为 new）
+export CLOUDFLARE_DEFAULT=new
+```
+
+行为约定：
+- 仅配置旧的单套 `CLOUDFLARE_*` 时：合成账号名 `old`，`cf_default=old`，行为与改造前一致
+- 一旦配置了 `new`：`cf_default` 默认为 `new`；pending 域名首次成功 `add_zone` 后写入 `domains.cf_account`
+- 已同步域名按行内 `cf_account` 选客户端；缺失则回退 `old`
+- 打开数据库时自动迁移：为 `domains` 增加 `cf_account`，并把已同步行回填为 `old`
+- `list-domains` / `stats` / `migration-status` 可查看域名挂在哪个 CF 账号
+
+> TODO（后续阶段）：批量「旧→新」迁移命令；当前不会自动迁存量域。
 
 3. 运行工具：
 ```bash

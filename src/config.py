@@ -41,11 +41,13 @@ class Config:
         self.godaddy_api_key: Optional[str] = None
         self.godaddy_api_secret: Optional[str] = None
         
-        # CloudFlare配置
+        # CloudFlare配置（单账号字段保留向后兼容；多账号走 cf_accounts）
         self.cloudflare_api_key: Optional[str] = None
         self.cloudflare_email: Optional[str] = None
         self.cloudflare_api_token: Optional[str] = None  # 向后兼容
         self.cloudflare_account_id: Optional[str] = None
+        self.cf_accounts: Dict[str, Dict[str, Optional[str]]] = {}
+        self.cf_default: str = "old"
         
         # 数据库配置
         self.database_path: str = "./domains.db"
@@ -98,23 +100,26 @@ class Config:
             file_config.get('godaddy_api_secret')
         )
         
-        # CloudFlare配置
+        # CloudFlare配置（单账号字段）
         self.cloudflare_api_key = (
-            os.getenv('CLOUDFLARE_API_KEY') or 
+            os.getenv('CLOUDFLARE_API_KEY') or
             file_config.get('cloudflare_api_key')
         )
         self.cloudflare_email = (
-            os.getenv('CLOUDFLARE_EMAIL') or 
+            os.getenv('CLOUDFLARE_EMAIL') or
             file_config.get('cloudflare_email')
         )
         self.cloudflare_api_token = (
-            os.getenv('CLOUDFLARE_API_TOKEN') or 
+            os.getenv('CLOUDFLARE_API_TOKEN') or
             file_config.get('cloudflare_api_token')
         )
         self.cloudflare_account_id = (
-            os.getenv('CLOUDFLARE_ACCOUNT_ID') or 
+            os.getenv('CLOUDFLARE_ACCOUNT_ID') or
             file_config.get('cloudflare_account_id')
         )
+
+        # CloudFlare 多账号注册表（old/new）
+        self._load_cf_accounts(file_config)
         
         # 数据库配置
         self.database_path = (
@@ -246,7 +251,7 @@ class Config:
         if not os.path.exists(self.config_file):
             logger.debug(f"配置文件不存在: {self.config_file}")
             return {}
-        
+
         try:
             with open(self.config_file, 'r', encoding='utf-8') as f:
                 config = json.load(f)
@@ -255,6 +260,151 @@ class Config:
         except (json.JSONDecodeError, IOError) as e:
             logger.error(f"加载配置文件失败: {e}")
             return {}
+
+    def _account_creds_from_prefix(self, prefix: str) -> Optional[Dict[str, Optional[str]]]:
+        """从 CLOUDFLARE_<PREFIX>_* 环境变量组装一组凭据；无效则返回 None。"""
+        api_key = os.getenv(f'CLOUDFLARE_{prefix}_API_KEY')
+        email = os.getenv(f'CLOUDFLARE_{prefix}_EMAIL')
+        api_token = os.getenv(f'CLOUDFLARE_{prefix}_API_TOKEN')
+        account_id = os.getenv(f'CLOUDFLARE_{prefix}_ACCOUNT_ID')
+        if not ((api_key and email) or api_token):
+            return None
+        return {
+            'api_key': api_key,
+            'email': email,
+            'api_token': api_token,
+            'account_id': account_id,
+        }
+
+    def _legacy_single_account_creds(self) -> Optional[Dict[str, Optional[str]]]:
+        """从旧版单套 CLOUDFLARE_* 字段组装凭据。"""
+        if (self.cloudflare_api_key and self.cloudflare_email) or self.cloudflare_api_token:
+            return {
+                'api_key': self.cloudflare_api_key,
+                'email': self.cloudflare_email,
+                'api_token': self.cloudflare_api_token,
+                'account_id': self.cloudflare_account_id,
+            }
+        return None
+
+    def _load_cf_accounts(self, file_config: Dict[str, Any]) -> None:
+        """
+        加载 CloudFlare 多账号注册表。
+
+        优先级：
+        1. 配置文件 cf_accounts / CLOUDFLARE_ACCOUNTS_JSON
+        2. CLOUDFLARE_OLD_* / CLOUDFLARE_NEW_* 前缀环境变量
+        3. 旧版单套 CLOUDFLARE_* → 合成名为 old 的唯一账号
+
+        默认账号：
+        - 显式 CLOUDFLARE_DEFAULT / cf_default（若该名已存在）
+        - 否则：有 new 则默认 new；否则指向已有账号（优先 old）
+        """
+        accounts: Dict[str, Dict[str, Optional[str]]] = {}
+
+        # 1) JSON / 配置文件注册表
+        raw_accounts = None
+        env_json = os.getenv('CLOUDFLARE_ACCOUNTS_JSON')
+        if env_json:
+            try:
+                raw_accounts = json.loads(env_json)
+            except json.JSONDecodeError as e:
+                logger.error(f"解析 CLOUDFLARE_ACCOUNTS_JSON 失败: {e}")
+        if raw_accounts is None:
+            raw_accounts = file_config.get('cf_accounts')
+
+        if isinstance(raw_accounts, dict):
+            for name, creds in raw_accounts.items():
+                if not isinstance(creds, dict):
+                    continue
+                api_key = creds.get('api_key') or creds.get('cloudflare_api_key')
+                email = creds.get('email') or creds.get('cloudflare_email')
+                api_token = creds.get('api_token') or creds.get('cloudflare_api_token')
+                account_id = creds.get('account_id') or creds.get('cloudflare_account_id')
+                if (api_key and email) or api_token:
+                    accounts[str(name)] = {
+                        'api_key': api_key,
+                        'email': email,
+                        'api_token': api_token,
+                        'account_id': account_id,
+                    }
+
+        # 2) 前缀环境变量（可与 JSON 合并；同名覆盖）
+        for name in ('old', 'new'):
+            prefixed = self._account_creds_from_prefix(name.upper())
+            if prefixed:
+                accounts[name] = prefixed
+
+        # 3) 旧版单套 → old（仅在尚未有任何账号时）
+        if not accounts:
+            legacy = self._legacy_single_account_creds()
+            if legacy:
+                accounts['old'] = legacy
+
+        # 若已有多账号注册表但缺 old，且仍配置了旧单套，补成 old
+        if 'old' not in accounts:
+            legacy = self._legacy_single_account_creds()
+            if legacy:
+                accounts['old'] = legacy
+
+        self.cf_accounts = accounts
+
+        # 同步兼容字段：指向 default 账号凭据，便于旧代码读取
+        default_name = self._resolve_cf_default(file_config)
+        self.cf_default = default_name
+        if default_name and default_name in self.cf_accounts:
+            creds = self.cf_accounts[default_name]
+            self.cloudflare_api_key = creds.get('api_key') or self.cloudflare_api_key
+            self.cloudflare_email = creds.get('email') or self.cloudflare_email
+            self.cloudflare_api_token = creds.get('api_token') or self.cloudflare_api_token
+            self.cloudflare_account_id = creds.get('account_id') or self.cloudflare_account_id
+
+        logger.debug(
+            f"CloudFlare 账号已加载: {list(self.cf_accounts.keys())}, default={self.cf_default}"
+        )
+
+    def _resolve_cf_default(self, file_config: Dict[str, Any]) -> str:
+        """根据已加载账号与显式配置决定 cf_default。"""
+        explicit = (
+            os.getenv('CLOUDFLARE_DEFAULT')
+            or file_config.get('cf_default')
+        )
+        if explicit and explicit in self.cf_accounts:
+            return explicit
+
+        if 'new' in self.cf_accounts:
+            return 'new'
+        if 'old' in self.cf_accounts:
+            return 'old'
+        if self.cf_accounts:
+            return next(iter(self.cf_accounts.keys()))
+        return 'old'
+
+    def get_cf_account_names(self) -> List[str]:
+        """列出已配置的 CloudFlare 账号名。"""
+        return list(self.cf_accounts.keys())
+
+    def get_cf_credentials(self, name: str) -> Dict[str, Optional[str]]:
+        """
+        按账号名取凭据。
+
+        Raises:
+            KeyError: 账号不存在
+        """
+        if name not in self.cf_accounts:
+            raise KeyError(f"CloudFlare 账号不存在: {name}")
+        return dict(self.cf_accounts[name])
+
+    def get_cf_default(self) -> str:
+        """返回默认 CloudFlare 账号名。"""
+        return self.cf_default
+
+    def get_legacy_cf_account_name(self) -> str:
+        """存量已同步域名回填时使用的旧账号名（约定 old，若无 old 则取第一个）。"""
+        if 'old' in self.cf_accounts:
+            return 'old'
+        names = self.get_cf_account_names()
+        return names[0] if names else 'old'
     
     def save_config(self) -> None:
         """保存配置到文件"""
@@ -268,6 +418,8 @@ class Config:
             'cloudflare_email': self.cloudflare_email,
             'cloudflare_api_token': self.cloudflare_api_token,
             'cloudflare_account_id': self.cloudflare_account_id,
+            'cf_accounts': self.cf_accounts or None,
+            'cf_default': self.cf_default,
             'database_path': self.database_path,
             'log_level': self.log_level,
             'log_file': self.log_file,
@@ -312,18 +464,30 @@ class Config:
         if not self.godaddy_api_secret:
             errors.append("缺少GoDaddy API Secret配置")
         
-        # 检查CloudFlare认证配置
-        if not (self.cloudflare_api_key and self.cloudflare_email) and not self.cloudflare_api_token:
-            errors.append("缺少CloudFlare认证配置 (需要API Key+Email 或 API Token)")
-        
-        if self.cloudflare_api_key and not self.cloudflare_email:
-            errors.append("使用CloudFlare API Key时必须配置Email")
-        
-        if self.cloudflare_email and not self.cloudflare_api_key:
-            errors.append("使用CloudFlare Email时必须配置API Key")
-        
-        if not self.cloudflare_account_id:
-            errors.append("缺少CloudFlare Account ID配置")
+        # 检查CloudFlare认证配置（多账号优先）
+        if not self.cf_accounts:
+            if not (self.cloudflare_api_key and self.cloudflare_email) and not self.cloudflare_api_token:
+                errors.append("缺少CloudFlare认证配置 (需要API Key+Email 或 API Token)")
+            if self.cloudflare_api_key and not self.cloudflare_email:
+                errors.append("使用CloudFlare API Key时必须配置Email")
+            if self.cloudflare_email and not self.cloudflare_api_key:
+                errors.append("使用CloudFlare Email时必须配置API Key")
+            if not self.cloudflare_account_id:
+                errors.append("缺少CloudFlare Account ID配置")
+        else:
+            if self.cf_default not in self.cf_accounts:
+                errors.append(f"cf_default={self.cf_default} 不在已配置账号中: {list(self.cf_accounts.keys())}")
+            for name, creds in self.cf_accounts.items():
+                has_key_email = bool(creds.get('api_key') and creds.get('email'))
+                has_token = bool(creds.get('api_token'))
+                if not has_key_email and not has_token:
+                    errors.append(f"CloudFlare账号 [{name}] 缺少认证配置")
+                if creds.get('api_key') and not creds.get('email'):
+                    errors.append(f"CloudFlare账号 [{name}] 使用API Key时必须配置Email")
+                if creds.get('email') and not creds.get('api_key'):
+                    errors.append(f"CloudFlare账号 [{name}] 使用Email时必须配置API Key")
+                if not creds.get('account_id'):
+                    errors.append(f"CloudFlare账号 [{name}] 缺少 Account ID")
         
         # 检查数据库路径
         if not self.database_path:
@@ -368,6 +532,14 @@ class Config:
     
     def get_config_summary(self) -> Dict[str, Any]:
         """获取配置摘要（隐藏敏感信息）"""
+        masked_accounts = {}
+        for name, creds in self.cf_accounts.items():
+            masked_accounts[name] = {
+                'api_key': '***' if creds.get('api_key') else None,
+                'email': '***' if creds.get('email') else None,
+                'api_token': '***' if creds.get('api_token') else None,
+                'account_id': '***' if creds.get('account_id') else None,
+            }
         return {
             'godaddy_api_key': '***' if self.godaddy_api_key else None,
             'godaddy_api_secret': '***' if self.godaddy_api_secret else None,
@@ -375,6 +547,8 @@ class Config:
             'cloudflare_email': '***' if self.cloudflare_email else None,
             'cloudflare_api_token': '***' if self.cloudflare_api_token else None,
             'cloudflare_account_id': '***' if self.cloudflare_account_id else None,
+            'cf_accounts': masked_accounts,
+            'cf_default': self.cf_default,
             'database_path': self.database_path,
             'log_level': self.log_level,
             'log_file': self.log_file,
